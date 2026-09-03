@@ -5,9 +5,9 @@ Controllers, executors, and a Gateway bridge wiring the `mm_core` brain ("Keeper
 body. Translates `ExecIntent` into venue-agnostic order specs, runs AC / Passive-Aggressive algorithms,
 collects fill-level PnL / markout / slippage analytics. `hb` == **Hummingbot** everywhere in this repo.
 
-## Role in the monorepo
+## Role in the multirepo
 
-- `/mnt/data1/cricri/projects/amm-solution` monorepo; depends on `mm_core` and `perp_bot` (pip install -e).
+- `/mnt/data1/cricri/projects/amm-solution` multirepo; depends on `mm_core` and `perp_bot` (pip install -e).
 - `opms.controllers.perp_mm_controller` is the **only** module that imports `hummingbot`; everything else stays HB-free.
 
 ## Duplicate exec layer — READ THIS
@@ -30,6 +30,3 @@ collects fill-level PnL / markout / slippage analytics. `hb` == **Hummingbot** e
 - `pytest` is the test runner. Tests need NO live Hummingbot runtime — `conftest.py` injects stub HB modules via `sys.modules` (enums, events, data types, `ExecutorBase`).
 - Keep algorithm math (`_ac_math`) pure: no I/O, no asyncio, no service deps, HB-free, independently testable.
 - Editing: prefer `patch` with unique context over `write_file`. Re-read the file first; patch hallucinates old_string often.
-- When prompting for selection, list items numbered (1, 2, 3...). Never ask more than one yes/no question.
-- Safety-first: reversible actions only (trash > rm). Scientific rigor: verify everything, never guess. Minimalist and lean.
-- Direct infra changes ask first, or give the exact sudo command. Communication: concise, terse, English only. "y" = go ahead.
