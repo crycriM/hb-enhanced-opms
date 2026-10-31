@@ -12,6 +12,7 @@ accepts any CandlesProvider — tested without a real HB runtime.
 
 import asyncio
 import logging
+import math
 import time
 from decimal import Decimal
 from typing import Literal, Optional, Union
@@ -31,9 +32,36 @@ from hummingbot.strategy_v2.executors.executor_base import ExecutorBase
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
 
+from pydantic import model_validator
+
 from opms.executors._ac_math import build_schedule
 
 logger = logging.getLogger(__name__)
+
+# Conservative limits for this remediation (2026-10-01); record a concrete
+# operational need before raising them.
+MAX_AC_INTERVALS = 200
+MIN_AC_INTERVAL_S = 1.0
+
+
+def validate_ac_config(config) -> None:
+    """Reject, never clamp: AC is OPEN-only (no reduce-only proof per slice)
+    and its schedule is bounded before anything is allocated."""
+    if config.position_action != PositionAction.OPEN:
+        raise ValueError(
+            f"AC executes OPEN only (got {config.position_action}); route closes and "
+            f"de-risk to the reduce-only passive-aggressive executor"
+        )
+    if not 1 <= config.num_intervals <= MAX_AC_INTERVALS:
+        raise ValueError(f"num_intervals must be within 1..{MAX_AC_INTERVALS} (got {config.num_intervals})")
+    duration = config.duration_seconds
+    if not (math.isfinite(duration) and duration > 0):
+        raise ValueError(f"duration_seconds must be finite and positive (got {duration})")
+    if duration / config.num_intervals < MIN_AC_INTERVAL_S:
+        raise ValueError(
+            f"duration_seconds {duration} over {config.num_intervals} intervals is under "
+            f"{MIN_AC_INTERVAL_S} s per slice"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -58,6 +86,13 @@ class ACScheduleExecutorConfig(ExecutorConfigBase):
     volume_forecast: bool = False
     # For perp connectors
     leverage: int = 1
+    # Validated OPEN-only; a reduce-only AC needs its own per-slice proof.
+    position_action: PositionAction = PositionAction.OPEN
+
+    @model_validator(mode="after")
+    def _validate(self):
+        validate_ac_config(self)
+        return self
 
 
 # ---------------------------------------------------------------------------
@@ -88,6 +123,7 @@ class ACScheduleExecutor(ExecutorBase):
             max_retries=max_retries,
         )
         self.config: ACScheduleExecutorConfig = config
+        validate_ac_config(config)  # also covers model_construct(), which skips validators
 
         # Build clock-time schedule immediately; may be replaced by volume-aware
         # schedule on first control_task if volume_forecast is enabled.
@@ -206,7 +242,9 @@ class ACScheduleExecutor(ExecutorBase):
         if self.status == RunnableStatus.RUNNING:
             await self._tick()
         elif self.status == RunnableStatus.SHUTTING_DOWN:
-            self.close_execution_by(CloseType.COMPLETED)
+            # early_stop() already chose EARLY_STOP / POSITION_HOLD; a run that
+            # exhausted its schedule closes with the outcome-true type instead.
+            self.close_execution_by(self.close_type or self._final_close_type())
 
     # ------------------------------------------------------------------
     # Main logic
@@ -223,7 +261,7 @@ class ACScheduleExecutor(ExecutorBase):
         if self._slice_idx >= len(self._schedule):
             # All slices submitted; wait for outstanding fills.
             if self._all_done():
-                self.close_execution_by(CloseType.COMPLETED)
+                self.close_execution_by(self._final_close_type())
             return
 
         # Pace slices: submit when the current interval has elapsed.
@@ -255,7 +293,7 @@ class ACScheduleExecutor(ExecutorBase):
             order_type=OrderType.MARKET,
             side=self.config.side,
             amount=amount,
-            position_action=PositionAction.OPEN,
+            position_action=self.config.position_action,
         )
         tracked = TrackedOrder(order_id=order_id)
         self._submitted.append(tracked)
@@ -370,6 +408,21 @@ class ACScheduleExecutor(ExecutorBase):
         self.close_timestamp = self._strategy.current_timestamp
         self._status = RunnableStatus.TERMINATED
         self.stop()
+
+    def _final_close_type(self) -> CloseType:
+        """Close type must describe what happened, not merely that the run ended."""
+        if self._current_retries > self._max_retries:
+            return CloseType.FAILED
+        if self._cumulative_filled >= self.config.total_amount_base:
+            return CloseType.COMPLETED
+        logger.warning(
+            f"AC: closing under-filled ({self._cumulative_filled}/{self.config.total_amount_base}) — TIME_LIMIT"
+        )
+        return CloseType.TIME_LIMIT
+
+    def evaluate_max_retries(self) -> None:
+        if self._current_retries > self._max_retries:
+            self.close_execution_by(CloseType.FAILED)
 
 
 __all__ = ["ACScheduleExecutorConfig", "ACScheduleExecutor"]

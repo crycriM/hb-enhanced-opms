@@ -11,6 +11,11 @@ import time
 import pytest
 
 from mm_core.inventory import Caps
+from mm_core.contracts import (
+    LegQuoteSpec,
+    PortfolioDecisionAudit,
+    PortfolioExecIntent,
+)
 
 from perp_bot.config import PerpPairConfig
 from perp_bot.keeper import Keeper
@@ -59,13 +64,19 @@ def snapshots(n=20, mid=50000.0, drift=0.0, funding_rate=None):
 
 def make_config():
     return PerpPairConfig(coin="BTC", gamma=1.0, kappa=0.5, exchange="hyperliquid",
+                           max_market_data_age_s=15.0,
                            caps=Caps(max_position=10.0, critical_position=20.0))
 
 
 @pytest.mark.asyncio
 async def test_bridge_matches_oracle_keeper(tmp_path):
     ticks = snapshots(n=15, drift=25.0)
-    position = Position(coin="BTC", position=0.0, equity=1000.0)
+    position = Position(
+        coin="BTC",
+        position=0.0,
+        equity=1000.0,
+        margin_available=1000.0,
+    )
 
     oracle_log = tmp_path / "oracle.jsonl"
     oracle_client = _StaticPositionClient(position)
@@ -105,8 +116,107 @@ def test_intent_to_order_specs_quote():
                          quote=QuoteSpec(bid_price=99.0, ask_price=101.0, bid_size=1.0, ask_size=1.0))
     specs = intent_to_order_specs(intent)
     assert specs == [
-        OrderSpec(cancel_all=True, side="buy", price=99.0, amount=1.0, urgency="normal"),
-        OrderSpec(cancel_all=False, side="sell", price=101.0, amount=1.0, urgency="normal"),
+        OrderSpec(side="buy", price=99.0, amount=1.0, urgency="normal"),
+        OrderSpec(side="sell", price=101.0, amount=1.0, urgency="normal"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_in_process_client_admits_grouped_generation_and_dedupes():
+    intent = PortfolioExecIntent(
+        schema_version=2,
+        venue="hyperliquid",
+        coin="BTC",
+        portfolio_id="btc-mirror",
+        generation=1,
+        as_of_ts=time.time() - 1.0,
+        expires_at=time.time() + 10.0,
+        quotes=(
+            LegQuoteSpec("long", "buy", 99.0, 1.0, False),
+            LegQuoteSpec("short", "sell", 101.0, 1.0, False),
+        ),
+        target_net_inventory_base=0.0,
+        client_id="btc-mirror-1",
+        cancel_previous=True,
+        audit=PortfolioDecisionAudit(
+            ts=time.time() - 1.0,
+            net_base=0.0,
+            gross_notional_usd=200.0,
+        ),
+    )
+    client = InProcessClient()
+
+    accepted = await client.send_intent(intent)
+    duplicate = await client.send_intent(intent)
+
+    assert accepted["status"] == "accepted"
+    assert duplicate["status"] == "duplicate"
+    assert client.last_portfolio_intent == intent
+
+
+@pytest.mark.asyncio
+async def test_in_process_client_rejects_stale_grouped_generation():
+    now = time.time()
+    base = dict(
+        schema_version=2,
+        venue="hyperliquid",
+        coin="BTC",
+        portfolio_id="btc-mirror",
+        as_of_ts=now - 1.0,
+        expires_at=now + 10.0,
+        quotes=(LegQuoteSpec("long", "buy", 99.0, 1.0, False),),
+        target_net_inventory_base=0.0,
+        cancel_previous=True,
+        audit=PortfolioDecisionAudit(ts=now - 1.0, net_base=0.0, gross_notional_usd=100.0),
+    )
+    client = InProcessClient()
+    await client.send_intent(PortfolioExecIntent(generation=2, client_id="new", **base))
+
+    stale = await client.send_intent(
+        PortfolioExecIntent(generation=1, client_id="old", **base)
+    )
+
+    assert stale["status"] == "rejected"
+    assert "generation_stale" in stale["errors"]
+
+
+@pytest.mark.parametrize(
+    ("position", "expected_buy_reduce_only", "expected_sell_reduce_only"),
+    [
+        (0.0769, False, True),
+        (-2.0, True, False),
+        (0.0, False, False),
+    ],
+)
+def test_inventory_reducing_quote_side_is_reduce_only(
+    position, expected_buy_reduce_only, expected_sell_reduce_only
+):
+    """Venue reduce-only is the last line of defence against stale quote
+    overlap flipping a position through flat."""
+    from mm_core.contracts import ExecIntent, QuoteSpec
+
+    intent = ExecIntent(
+        venue="hyperliquid", coin="BTC", target_inventory=0.4,
+        current_inventory=position,
+        quote=QuoteSpec(bid_price=99.0, ask_price=101.0, bid_size=1.0, ask_size=1.0),
+    )
+    specs = intent_to_order_specs(intent)
+
+    assert specs[0].reduce_only is expected_buy_reduce_only
+    assert specs[1].reduce_only is expected_sell_reduce_only
+
+
+def test_zero_sized_quote_side_is_not_routed():
+    from mm_core.contracts import ExecIntent, QuoteSpec
+
+    intent = ExecIntent(
+        venue="hyperliquid", coin="BTC", target_inventory=0.4,
+        current_inventory=0.0,
+        quote=QuoteSpec(bid_price=99.0, ask_price=None, bid_size=0.1, ask_size=0.0),
+    )
+
+    assert intent_to_order_specs(intent) == [
+        OrderSpec(side="buy", price=99.0, amount=0.1, urgency="normal"),
     ]
 
 
@@ -119,7 +229,7 @@ def test_intent_to_order_specs_de_risk():
                          current_inventory=5.0, quote=None, urgency="normal",
                          strategy_hint="passive_aggressive")
     specs = intent_to_order_specs(intent)
-    assert specs == [OrderSpec(cancel_all=True)]
+    assert specs == []
 
 
 def test_intent_to_order_specs_none():
@@ -183,3 +293,52 @@ def test_intent_to_execution_request_quote_present():
     intent = ExecIntent(venue="hl", coin="BTC", target_inventory=0.0,
                          quote=QuoteSpec(bid_price=99.0, ask_price=101.0, bid_size=1.0, ask_size=1.0))
     assert intent_to_execution_request(intent) is None
+
+
+def test_flat_position_retires_stale_non_quoting_intent():
+    from mm_core.contracts import ExecIntent
+
+    client = InProcessClient()
+    intent = ExecIntent(
+        venue="hyperliquid", coin="ETH", target_inventory=0.0,
+        current_inventory=0.4, quote=None, urgency="immediate",
+    )
+    client.last_intent = intent
+
+    client.set_positions({
+        "ETH": Position(coin="ETH", position=0.4, equity=700.0),
+    })
+    assert client.last_intent is intent
+
+    client.set_positions({
+        "ETH": Position(coin="ETH", position=0.0, equity=700.0),
+    })
+    assert client.last_intent is None
+
+
+@pytest.mark.asyncio
+async def test_non_quoting_intent_stays_latched_until_target_is_reached():
+    from mm_core.contracts import ExecIntent, QuoteSpec
+
+    client = InProcessClient()
+    flatten = ExecIntent(
+        venue="hyperliquid", coin="ETH", target_inventory=0.0,
+        current_inventory=0.1, quote=None, urgency="emergency",
+    )
+    client.set_positions({"ETH": Position(coin="ETH", position=0.1, equity=300.0)})
+    await client.send_intent(flatten)
+
+    quote = ExecIntent(
+        venue="hyperliquid", coin="ETH", target_inventory=0.4,
+        current_inventory=0.1,
+        quote=QuoteSpec(bid_price=2999.0, ask_price=3001.0,
+                        bid_size=0.1, ask_size=0.1),
+        urgency="passive",
+    )
+    await client.send_intent(quote)
+    assert client.last_intent is flatten
+
+    client.set_positions({"ETH": Position(coin="ETH", position=0.0, equity=300.0)})
+    assert client.last_intent is None
+    await client.send_intent(quote)
+    assert client.last_intent is quote

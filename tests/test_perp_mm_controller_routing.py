@@ -116,21 +116,23 @@ class TestExecutionRouting:
         assert c.child_order_quantity == Decimal("1.0")
 
     def test_emergency_routes_to_pa_short_cycle(self, config, md):
-        """emergency above min_size → PA with 10s cycle."""
+        """emergency above min_size → PA with 5s cycle."""
         req = ExecutionRequest(side="sell", amount=5.0, urgency="emergency", reduce_only=True)
         actions = _exec_actions(req, config, md)
         c = actions[0]["config"]
         assert isinstance(c, PassiveAggressiveExecutorConfig)
-        assert c.child_order_time_limit == 10.0
+        assert c.child_order_time_limit == 5.0
         assert c.child_order_refresh_time == 5.0
 
-    def test_immediate_routes_to_twap(self, config, md):
-        """immediate → TwapExecutorConfig."""
+    def test_immediate_routes_to_bounded_pa(self, config, md):
+        """immediate quote-stop flatten → one bounded reduce-only PA child."""
         req = ExecutionRequest(side="sell", amount=5.0, urgency="immediate", reduce_only=True)
         actions = _exec_actions(req, config, md)
         c = actions[0]["config"]
-        assert c.type == "twap_executor"
-        assert c.duration_seconds == 120
+        assert isinstance(c, PassiveAggressiveExecutorConfig)
+        assert c.total_amount_base == Decimal("5.0")
+        assert c.child_order_quantity == Decimal("5.0")
+        assert c.child_order_time_limit == 15.0
 
     def test_emergency_below_min_size_falls_back(self, config, md):
         """emergency below min_order_size → OrderExecutorConfig MARKET."""
@@ -186,14 +188,15 @@ def _exec_actions(req: ExecutionRequest, config, md):
         return [{"config": c}]
 
     if req.urgency == "immediate":
-        from hummingbot.strategy_v2.executors.twap_executor.data_types import TwapExecutorConfig
-        c = TwapExecutorConfig(
+        c = PassiveAggressiveExecutorConfig(
             timestamp=ts,
             connector_name=config.connector_name,
             trading_pair=config.trading_pair,
             side=side,
             total_amount_base=Decimal(str(req.amount)),
-            duration_seconds=120,
+            child_order_quantity=Decimal(str(req.amount)),
+            child_order_time_limit=15.0,
+            child_order_refresh_time=15.0,
             leverage=config.leverage,
         )
         return [{"config": c}]
@@ -223,7 +226,7 @@ def _exec_actions(req: ExecutionRequest, config, md):
         side=side,
         total_amount_base=Decimal(str(req.amount)),
         child_order_quantity=Decimal(str(req.amount)),
-        child_order_time_limit=10.0,
+        child_order_time_limit=5.0,
         child_order_refresh_time=5.0,
         leverage=config.leverage,
     )

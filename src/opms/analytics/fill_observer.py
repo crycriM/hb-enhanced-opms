@@ -27,7 +27,7 @@ The observer is HB-aware only for event registration; the analytics objects
 
 import logging
 import time
-from decimal import Decimal
+from collections import deque
 from typing import Optional
 
 from hummingbot.core.event.event_forwarder import SourceInfoEventForwarder
@@ -49,22 +49,27 @@ class FillObserver:
     execution quality metrics on one trading pair.
     """
 
+    MID_BUFFER_MAXLEN = 4096
+
     def __init__(
         self,
         venue: str,
         symbol: str,
         markout_horizons: tuple[float, ...] = (10.0, 30.0, 60.0),
+        ledger: PnLLedger | None = None,
+        markout: MarkoutTracker | None = None,
     ):
         self.venue = venue
         self.symbol = symbol
 
-        self._ledger = PnLLedger(venue=venue, symbol=symbol)
-        self._markout = MarkoutTracker(horizons=markout_horizons)
+        self._ledger = ledger if ledger is not None else PnLLedger(venue=venue, symbol=symbol)
+        self._markout = markout if markout is not None else MarkoutTracker(horizons=markout_horizons)
 
         # Slippage tracking: fill_price vs mid_at_fill (bps, signed)
         self._slippage_bps: list[float] = []
         self._last_mid: Optional[float] = None
-        self._last_mid_ts: Optional[float] = None
+        self._mid_buffer: deque[tuple[float, float]] = deque(maxlen=self.MID_BUFFER_MAXLEN)
+        self.last_fill_ts: Optional[float] = None
 
         # HB event forwarder — registered against the connector
         self._fill_forwarder = SourceInfoEventForwarder(self._on_fill_event)
@@ -110,12 +115,39 @@ class FillObserver:
         if ts is None:
             ts = time.time()
         self._last_mid = mid
-        self._last_mid_ts = ts
+        self._mid_buffer.append((ts, mid))
         self._markout.on_mid(ts, mid)
+
+    def _mid_at(self, ts: float) -> Optional[float]:
+        """Most recent observed mid at or before the fill's event time."""
+        for mid_ts, mid in reversed(self._mid_buffer):
+            if mid_ts <= ts:
+                return mid
+        return self._last_mid  # fill older than the buffer; keep it, disclose staleness
 
     # ------------------------------------------------------------------
     # HB event callback
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _fee_in_quote_token(event: OrderFilledEvent) -> float:
+        """Sum percent and all flat fees in quote terms; never lose a fill."""
+        try:
+            return float(event.trade_fee.fee_amount_in_token(
+                trading_pair=event.trading_pair, price=event.price,
+                order_amount=event.amount,
+                token=event.trading_pair.split("-")[1],
+            ))
+        except Exception as exc:
+            # A missing rate oracle must not silently erase real fill economics.
+            logger.warning(
+                "FillObserver: fee conversion failed for %s order %s (%s); "
+                "recording fill with fee=0",
+                event.trading_pair,
+                event.order_id,
+                exc,
+            )
+            return 0.0
 
     def _on_fill_event(
         self,
@@ -128,18 +160,15 @@ class FillObserver:
         if event.trading_pair != self.symbol:
             return
 
-        ts = time.time()
+        ts = float(event.timestamp)
+        self.last_fill_ts = time.time()  # receipt time drives position reconciliation
         side = "buy" if event.trade_type == TradeType.BUY else "sell"
         price = float(event.price)
         size = float(event.amount)
-        fee = float(
-            event.trade_fee.flat_fees[0].amount
-            if event.trade_fee.flat_fees
-            else Decimal("0")
-        )
+        fee = self._fee_in_quote_token(event)
 
-        # Mid at fill — use the most recently observed mid.
-        mid_at_fill = self._last_mid
+        # Mid at fill — the mid in force at the event's own timestamp.
+        mid_at_fill = self._mid_at(ts)
 
         fill = Fill(
             ts=ts,
@@ -150,7 +179,13 @@ class FillObserver:
             mid_at_fill=mid_at_fill,
             label=f"order_{event.order_id[:8]}" if event.order_id else "",
         )
-        self._ledger.on_fill(fill)
+        try:
+            self._ledger.on_fill(fill)
+        except ValueError:
+            # The venue position is re-read every cycle, so dropping is safe; raising would
+            # propagate into Hummingbot's event dispatcher.
+            logger.error("FillObserver: dropping malformed fill %r", fill)
+            return
         self._markout.on_fill(ts, side, price, size)
 
         # Slippage: (fill_price - mid_at_fill) × direction / mid, in bps.
