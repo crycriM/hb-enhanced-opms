@@ -61,3 +61,25 @@ def test_startup_adoption_is_not_absorbed_and_funding_is_preserved():
     assert obs.position == pytest.approx(1.5)
     assert obs._ledger._cash_totals["funding"] == pytest.approx(-0.1)
     assert len(obs._ledger.fills) == 2
+
+
+def test_delayed_fill_uses_reconcile_provenance_not_clock_order_and_later_trade_is_kept():
+    ledger = PnLLedger(venue="hyperliquid", symbol="BTC-USD")
+    # A connector snapshot can include a trade before HB delivers its fill event.
+    # The snapshot and fill timestamps come from different clocks.
+    ledger.on_fill(Fill(ts=1020.0, side="buy", price=100.0, size=1.0,
+                        mid_at_fill=100.0, label="reconcile"))
+    ledger.on_funding(1020.0, rate=0.001, mid=100.0)
+    obs = FillObserver(venue="hyperliquid", symbol="BTC-USD", ledger=ledger)
+
+    delayed = _make_fill_event(TradeType.BUY, "100.0", "1.0", trade_id="delayed-1")
+    delayed.timestamp = 1021.0
+    obs._on_fill_event(0, None, delayed)
+    assert obs.position == pytest.approx(1.0)
+    assert obs._ledger._cash_totals["funding"] == pytest.approx(-0.1)
+
+    # The consumed reconcile cannot swallow a distinct later trade.
+    obs._on_fill_event(0, None, _make_fill_event(
+        TradeType.BUY, "101.0", "0.25", trade_id="new-2", order_id="ord2",
+    ))
+    assert obs.position == pytest.approx(1.25)
