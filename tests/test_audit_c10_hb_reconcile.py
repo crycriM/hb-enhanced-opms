@@ -46,3 +46,18 @@ def test_fill_observer_ignores_duplicate_exchange_trade_id():
 
     assert obs.position == pytest.approx(1.0)
     assert len(obs._ledger.explain(mid=100.0).fills) == 1
+
+
+def test_startup_adoption_is_not_absorbed_and_funding_is_preserved():
+    ledger = PnLLedger(venue="hyperliquid", symbol="BTC-USD")
+    # Startup position adoption is not a pending fill to absorb.
+    ledger.on_fill(Fill(ts=900.0, side="buy", price=100.0, size=1.0,
+                        mid_at_fill=100.0, label="reconcile"))
+    ledger.on_funding(950.0, rate=0.001, mid=100.0)
+    obs = FillObserver(venue="hyperliquid", symbol="BTC-USD", ledger=ledger)
+
+    obs._on_fill_event(0, None, _make_fill_event(TradeType.BUY, "100.0", "0.5", trade_id="t2"))
+
+    assert obs.position == pytest.approx(1.5)
+    assert obs._ledger._cash_totals["funding"] == pytest.approx(-0.1)
+    assert len(obs._ledger.fills) == 2
