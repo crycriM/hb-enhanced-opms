@@ -83,3 +83,19 @@ def test_delayed_fill_uses_reconcile_provenance_not_clock_order_and_later_trade_
         TradeType.BUY, "101.0", "0.25", trade_id="new-2", order_id="ord2",
     ))
     assert obs.position == pytest.approx(1.25)
+
+
+def test_keeper_marks_first_authoritative_position_as_startup_adoption():
+    from perp_bot.config import PerpPairConfig
+    from perp_bot.keeper import Keeper
+
+    keeper = Keeper(object(), PerpPairConfig(coin="BTC", max_market_data_age_s=60.0))
+    keeper._mid_history.append((10_000.0, 100.0))
+    keeper._reconcile_pnl_position(1.0)
+    obs = FillObserver(venue="hyperliquid", symbol="BTC-USD", ledger=keeper._pnl)
+    delayed = _make_fill_event(TradeType.BUY, "100.0", "0.5", trade_id="post-startup")
+    delayed.timestamp = 1.0
+    obs._on_fill_event(0, None, delayed)
+
+    assert keeper._pnl.fills[0].label == "adoption"
+    assert obs.position == pytest.approx(1.5)
