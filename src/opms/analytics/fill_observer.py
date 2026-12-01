@@ -131,10 +131,11 @@ class FillObserver:
     # ------------------------------------------------------------------
 
     def _absorb_snapshot_reconcile(self, fill: Fill) -> None:
-        """Record fill, absorbing any prior synthetic reconcile fill in the same direction."""
+        """Absorb only a same-side reconcile booked after the observed fill time."""
         existing = list(getattr(self._ledger, "fills", ()))
         has_matching_reconcile = any(
-            f.label == "reconcile" and f.side == fill.side for f in existing
+            f.label == "reconcile" and f.side == fill.side and f.ts > fill.ts
+            for f in existing
         )
         if not has_matching_reconcile:
             self._ledger.on_fill(fill)
@@ -143,7 +144,8 @@ class FillObserver:
         remaining_to_absorb = fill.size
         rebuilt_fills: list[Fill] = []
         for f in existing:
-            if f.label == "reconcile" and f.side == fill.side and remaining_to_absorb > 1e-12:
+            if (f.label == "reconcile" and f.side == fill.side and f.ts > fill.ts
+                    and remaining_to_absorb > 1e-12):
                 if f.size <= remaining_to_absorb + 1e-12:
                     remaining_to_absorb = max(0.0, remaining_to_absorb - f.size)
                     continue
@@ -160,6 +162,18 @@ class FillObserver:
         fresh = PnLLedger(venue=self._ledger.venue, symbol=self._ledger.symbol)
         for f in rebuilt_fills:
             fresh.on_fill(f)
+        # Rebuild WAC after removing the synthetic fill, but retain funding and
+        # other cash events that cannot be reconstructed from fills.
+        cash_flows = [flow for flow in self._ledger.cash_flows if flow.channel != "fee"]
+        cash_totals = {key: value for key, value in self._ledger._cash_totals.items()
+                       if key != "fee"}
+        fee_total = fresh._cash_totals.get("fee", 0.0)
+        fresh.cash_flows = cash_flows + [flow for flow in fresh.cash_flows if flow.channel == "fee"]
+        fresh._cash_totals = cash_totals
+        if fee_total:
+            fresh._cash_totals["fee"] = fee_total
+        fresh._last_ts = self._ledger._last_ts
+        fresh._last_mid = self._ledger._last_mid
         if self._last_mid is not None:
             fresh.mark(fill.ts, self._last_mid)
         self._ledger.__dict__.update(fresh.__dict__)
