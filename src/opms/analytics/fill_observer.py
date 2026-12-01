@@ -70,6 +70,7 @@ class FillObserver:
         self._last_mid: Optional[float] = None
         self._mid_buffer: deque[tuple[float, float]] = deque(maxlen=self.MID_BUFFER_MAXLEN)
         self.last_fill_ts: Optional[float] = None
+        self._seen_trade_ids: set[str] = set()
 
         # HB event forwarder — registered against the connector
         self._fill_forwarder = SourceInfoEventForwarder(self._on_fill_event)
@@ -129,6 +130,40 @@ class FillObserver:
     # HB event callback
     # ------------------------------------------------------------------
 
+    def _absorb_snapshot_reconcile(self, fill: Fill) -> None:
+        """Record fill, absorbing any prior synthetic reconcile fill in the same direction."""
+        existing = list(getattr(self._ledger, "fills", ()))
+        has_matching_reconcile = any(
+            f.label == "reconcile" and f.side == fill.side for f in existing
+        )
+        if not has_matching_reconcile:
+            self._ledger.on_fill(fill)
+            return
+
+        remaining_to_absorb = fill.size
+        rebuilt_fills: list[Fill] = []
+        for f in existing:
+            if f.label == "reconcile" and f.side == fill.side and remaining_to_absorb > 1e-12:
+                if f.size <= remaining_to_absorb + 1e-12:
+                    remaining_to_absorb = max(0.0, remaining_to_absorb - f.size)
+                    continue
+                rebuilt_fills.append(Fill(
+                    ts=f.ts, side=f.side, price=f.price,
+                    size=f.size - remaining_to_absorb,
+                    fee=f.fee, mid_at_fill=f.mid_at_fill, label=f.label,
+                ))
+                remaining_to_absorb = 0.0
+            else:
+                rebuilt_fills.append(f)
+        rebuilt_fills.append(fill)
+
+        fresh = PnLLedger(venue=self._ledger.venue, symbol=self._ledger.symbol)
+        for f in rebuilt_fills:
+            fresh.on_fill(f)
+        if self._last_mid is not None:
+            fresh.mark(fill.ts, self._last_mid)
+        self._ledger.__dict__.update(fresh.__dict__)
+
     @staticmethod
     def _fee_in_quote_token(event: OrderFilledEvent) -> float:
         """Sum percent and all flat fees in quote terms; never lose a fill."""
@@ -160,6 +195,14 @@ class FillObserver:
         if event.trading_pair != self.symbol:
             return
 
+        trade_id = getattr(event, "exchange_trade_id", None)
+        if trade_id is not None and str(trade_id) != "":
+            key = str(trade_id)
+            if key in self._seen_trade_ids:
+                logger.debug("FillObserver: ignoring duplicate exchange_trade_id=%s", key)
+                return
+            self._seen_trade_ids.add(key)
+
         ts = float(event.timestamp)
         self.last_fill_ts = time.time()  # receipt time drives position reconciliation
         side = "buy" if event.trade_type == TradeType.BUY else "sell"
@@ -180,7 +223,7 @@ class FillObserver:
             label=f"order_{event.order_id[:8]}" if event.order_id else "",
         )
         try:
-            self._ledger.on_fill(fill)
+            self._absorb_snapshot_reconcile(fill)
         except ValueError:
             # The venue position is re-read every cycle, so dropping is safe; raising would
             # propagate into Hummingbot's event dispatcher.

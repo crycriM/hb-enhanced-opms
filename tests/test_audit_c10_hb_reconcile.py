@@ -45,4 +45,4 @@ def test_fill_observer_ignores_duplicate_exchange_trade_id():
     obs._on_fill_event(0, None, ev)
 
     assert obs.position == pytest.approx(1.0)
-    assert len(obs._ledger.explain().fills) == 1
+    assert len(obs._ledger.explain(mid=100.0).fills) == 1
