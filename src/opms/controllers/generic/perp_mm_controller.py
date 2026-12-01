@@ -233,6 +233,7 @@ class PerpMMController(ControllerBase):
             ledger=self.keeper._pnl,
             markout=self.keeper._markout,
         )
+        self.keeper._reconcile_observer = self._fill_observer
         self._settled_executor_ids: set[str] = set()
         self._margin_cache: tuple[float, float] | None = None
         self._venue_circuit = VenueCircuitBreaker(
@@ -557,10 +558,9 @@ class PerpMMController(ControllerBase):
         """
         venue = float(self._current_base_position())
         observer = getattr(self, "_fill_observer", None)
-        last_fill = getattr(observer, "last_fill_ts", None)
-        if last_fill is None or time.time() - last_fill > 30.0:
+        if observer is None:
             return venue
-        return float(observer.position)
+        return float(observer.position_for_decision(venue))
 
     async def _current_margin_available(self) -> float:
         """Venue-computed liquidation distance for the margin-health stop.

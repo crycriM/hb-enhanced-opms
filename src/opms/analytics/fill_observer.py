@@ -71,6 +71,10 @@ class FillObserver:
         self._mid_buffer: deque[tuple[float, float]] = deque(maxlen=self.MID_BUFFER_MAXLEN)
         self.last_fill_ts: Optional[float] = None
         self._seen_trade_ids: set[str] = set()
+        self._fill_receipt_sequence = 0
+        self._reconcile_watermarks: dict[int, int] = {
+            id(fill): 0 for fill in self._ledger.fills if fill.label == "reconcile"
+        }
 
         # HB event forwarder — registered against the connector
         self._fill_forwarder = SourceInfoEventForwarder(self._on_fill_event)
@@ -130,11 +134,18 @@ class FillObserver:
     # HB event callback
     # ------------------------------------------------------------------
 
+    def note_position_reconcile(self, fill: Fill, *, startup: bool) -> None:
+        """Track runtime reconciles by receipt order; startup adoption is permanent."""
+        if not startup:
+            self._reconcile_watermarks[id(fill)] = self._fill_receipt_sequence
+
     def _absorb_snapshot_reconcile(self, fill: Fill) -> None:
-        """Absorb only a same-side reconcile booked after the observed fill time."""
+        """Absorb same-side runtime reconciles newer than the last observed fill."""
         existing = list(getattr(self._ledger, "fills", ()))
         has_matching_reconcile = any(
-            f.label == "reconcile" and f.side == fill.side and f.ts > fill.ts
+            f.label == "reconcile" and id(f) in self._reconcile_watermarks
+            and self._reconcile_watermarks[id(f)] < self._fill_receipt_sequence
+            and f.side == fill.side
             for f in existing
         )
         if not has_matching_reconcile:
@@ -143,20 +154,27 @@ class FillObserver:
 
         remaining_to_absorb = fill.size
         rebuilt_fills: list[Fill] = []
+        remaining_watermarks: dict[int, int] = {}
         for f in existing:
-            if (f.label == "reconcile" and f.side == fill.side and f.ts > fill.ts
+            watermark = self._reconcile_watermarks.get(id(f))
+            if (f.label == "reconcile" and watermark is not None
+                    and watermark < self._fill_receipt_sequence and f.side == fill.side
                     and remaining_to_absorb > 1e-12):
                 if f.size <= remaining_to_absorb + 1e-12:
                     remaining_to_absorb = max(0.0, remaining_to_absorb - f.size)
                     continue
-                rebuilt_fills.append(Fill(
+                remainder = Fill(
                     ts=f.ts, side=f.side, price=f.price,
                     size=f.size - remaining_to_absorb,
                     fee=f.fee, mid_at_fill=f.mid_at_fill, label=f.label,
-                ))
+                )
+                rebuilt_fills.append(remainder)
+                remaining_watermarks[id(remainder)] = watermark
                 remaining_to_absorb = 0.0
             else:
                 rebuilt_fills.append(f)
+                if watermark is not None:
+                    remaining_watermarks[id(f)] = watermark
         rebuilt_fills.append(fill)
 
         fresh = PnLLedger(venue=self._ledger.venue, symbol=self._ledger.symbol)
@@ -177,6 +195,7 @@ class FillObserver:
         if self._last_mid is not None:
             fresh.mark(fill.ts, self._last_mid)
         self._ledger.__dict__.update(fresh.__dict__)
+        self._reconcile_watermarks = remaining_watermarks
 
     @staticmethod
     def _fee_in_quote_token(event: OrderFilledEvent) -> float:
@@ -217,6 +236,7 @@ class FillObserver:
                 return
             self._seen_trade_ids.add(key)
 
+        self._fill_receipt_sequence += 1
         ts = float(event.timestamp)
         self.last_fill_ts = time.time()  # receipt time drives position reconciliation
         side = "buy" if event.trade_type == TradeType.BUY else "sell"
@@ -303,6 +323,18 @@ class FillObserver:
     @property
     def position(self) -> float:
         return self._ledger.position
+
+    @property
+    def has_pending_reconcile(self) -> bool:
+        return bool(self._reconcile_watermarks)
+
+    def position_for_decision(self, venue_position: float) -> float:
+        """Use venue truth when a provisional overlap still leaves the ledger uncertain."""
+        if self.has_pending_reconcile and abs(self.position - venue_position) > 1e-12:
+            return venue_position
+        if self.last_fill_ts is None or time.time() - self.last_fill_ts > 30.0:
+            return venue_position
+        return self.position
 
     @property
     def realized_pnl(self) -> float:
