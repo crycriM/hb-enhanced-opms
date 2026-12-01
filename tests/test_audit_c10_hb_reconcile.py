@@ -1,0 +1,48 @@
+"""Regression tests for Audit #10: HB FillObserver snapshot-ahead and duplicate fill protection."""
+
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pytest
+from hummingbot.core.data_type.common import TradeType
+
+from mm_core.pnl import Fill, PnLLedger
+from opms.analytics.fill_observer import FillObserver
+
+
+def _make_fill_event(trade_type=TradeType.BUY, price="100.0", amount="1.0", trade_id="t1", order_id="ord1"):
+    fee = SimpleNamespace(fee_amount_in_token=lambda **kw: Decimal("0"))
+    return SimpleNamespace(
+        trading_pair="BTC-USD",
+        timestamp=1000.0,
+        trade_type=trade_type,
+        price=Decimal(price),
+        amount=Decimal(amount),
+        trade_fee=fee,
+        order_id=order_id,
+        exchange_trade_id=trade_id,
+    )
+
+
+def test_fill_observer_snapshot_ahead_does_not_double_position():
+    ledger = PnLLedger(venue="hyperliquid", symbol="BTC-USD")
+    # Simulate Keeper._reconcile_pnl_position running BEFORE FillObserver sees the fill
+    ledger.on_fill(Fill(ts=1000.0, side="buy", price=110.0, size=1.0, mid_at_fill=110.0, label="reconcile"))
+    assert ledger.position == pytest.approx(1.0)
+
+    obs = FillObserver(venue="hyperliquid", symbol="BTC-USD", ledger=ledger)
+    obs._on_fill_event(0, None, _make_fill_event(TradeType.BUY, "100.0", "1.0", trade_id="t1"))
+
+    # Position must stay 1.0, NOT double to 2.0
+    assert obs.position == pytest.approx(1.0)
+    assert obs._ledger.position == pytest.approx(1.0)
+
+
+def test_fill_observer_ignores_duplicate_exchange_trade_id():
+    obs = FillObserver(venue="hyperliquid", symbol="BTC-USD")
+    ev = _make_fill_event(TradeType.BUY, "100.0", "1.0", trade_id="dup-99")
+    obs._on_fill_event(0, None, ev)
+    obs._on_fill_event(0, None, ev)
+
+    assert obs.position == pytest.approx(1.0)
+    assert len(obs._ledger.explain().fills) == 1
