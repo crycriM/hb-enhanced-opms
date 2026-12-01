@@ -39,6 +39,10 @@ from mm_core.markout import MarkoutTracker
 
 logger = logging.getLogger(__name__)
 
+# Venue poll interval (~15 s) + HB fill-lag bound (30 s): reconciles older than this cannot
+# represent an in-flight fill still lagging behind a position snapshot.
+RECONCILE_WATERMARK_TTL_S = 45.0
+
 
 class FillObserver:
     """
@@ -68,12 +72,17 @@ class FillObserver:
         # Slippage tracking: fill_price vs mid_at_fill (bps, signed)
         self._slippage_bps: list[float] = []
         self._last_mid: Optional[float] = None
+        self._last_mid_ts: Optional[float] = None
         self._mid_buffer: deque[tuple[float, float]] = deque(maxlen=self.MID_BUFFER_MAXLEN)
         self.last_fill_ts: Optional[float] = None
         self._seen_trade_ids: set[str] = set()
         self._fill_receipt_sequence = 0
-        self._reconcile_watermarks: dict[int, int] = {
-            id(fill): 0 for fill in self._ledger.fills if fill.label == "reconcile"
+        self._provisional_after_absorb = False
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        self._reconcile_watermarks: dict[int, tuple[int, float, float, Optional[float]]] = {
+            id(fill): (0, now_mono, now_wall, None)
+            for fill in self._ledger.fills if fill.label == "reconcile"
         }
 
         # HB event forwarder — registered against the connector
@@ -120,6 +129,7 @@ class FillObserver:
         if ts is None:
             ts = time.time()
         self._last_mid = mid
+        self._last_mid_ts = ts
         self._mid_buffer.append((ts, mid))
         self._markout.on_mid(ts, mid)
 
@@ -135,16 +145,35 @@ class FillObserver:
     # ------------------------------------------------------------------
 
     def note_position_reconcile(self, fill: Fill, *, startup: bool) -> None:
-        """Track runtime reconciles by receipt order; startup adoption is permanent."""
+        """Track runtime reconciles by receipt order and receipt age; startup adoption is permanent."""
         if not startup:
-            self._reconcile_watermarks[id(fill)] = self._fill_receipt_sequence
+            self._reconcile_watermarks[id(fill)] = (
+                self._fill_receipt_sequence,
+                time.monotonic(),
+                time.time(),
+                self._last_mid_ts,
+            )
+
+    def _prune_expired_watermarks(self) -> None:
+        if not self._reconcile_watermarks:
+            return
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        mid_ts_now = self._last_mid_ts
+        self._reconcile_watermarks = {
+            fid: wm for fid, wm in self._reconcile_watermarks.items()
+            if (now_mono - wm[1]) <= RECONCILE_WATERMARK_TTL_S
+            and (now_wall - wm[2]) <= RECONCILE_WATERMARK_TTL_S
+            and (wm[3] is None or mid_ts_now is None or (mid_ts_now - wm[3]) <= RECONCILE_WATERMARK_TTL_S)
+        }
 
     def _absorb_snapshot_reconcile(self, fill: Fill) -> None:
         """Absorb same-side runtime reconciles newer than the last observed fill."""
+        self._prune_expired_watermarks()
         existing = list(getattr(self._ledger, "fills", ()))
         has_matching_reconcile = any(
             f.label == "reconcile" and id(f) in self._reconcile_watermarks
-            and self._reconcile_watermarks[id(f)] < self._fill_receipt_sequence
+            and self._reconcile_watermarks[id(f)][0] < self._fill_receipt_sequence
             and f.side == fill.side
             for f in existing
         )
@@ -153,13 +182,15 @@ class FillObserver:
             return
 
         remaining_to_absorb = fill.size
+        absorbed_any = False
         rebuilt_fills: list[Fill] = []
-        remaining_watermarks: dict[int, int] = {}
+        remaining_watermarks: dict[int, tuple[int, float, float, Optional[float]]] = {}
         for f in existing:
             watermark = self._reconcile_watermarks.get(id(f))
             if (f.label == "reconcile" and watermark is not None
-                    and watermark < self._fill_receipt_sequence and f.side == fill.side
+                    and watermark[0] < self._fill_receipt_sequence and f.side == fill.side
                     and remaining_to_absorb > 1e-12):
+                absorbed_any = True
                 if f.size <= remaining_to_absorb + 1e-12:
                     remaining_to_absorb = max(0.0, remaining_to_absorb - f.size)
                     continue
@@ -196,6 +227,8 @@ class FillObserver:
             fresh.mark(fill.ts, self._last_mid)
         self._ledger.__dict__.update(fresh.__dict__)
         self._reconcile_watermarks = remaining_watermarks
+        if absorbed_any:
+            self._provisional_after_absorb = True
 
     @staticmethod
     def _fee_in_quote_token(event: OrderFilledEvent) -> float:
@@ -326,12 +359,17 @@ class FillObserver:
 
     @property
     def has_pending_reconcile(self) -> bool:
+        self._prune_expired_watermarks()
         return bool(self._reconcile_watermarks)
 
     def position_for_decision(self, venue_position: float) -> float:
-        """Use venue truth when a provisional overlap still leaves the ledger uncertain."""
-        if self.has_pending_reconcile and abs(self.position - venue_position) > 1e-12:
-            return venue_position
+        """Use venue truth when a provisional overlap or absorption leaves the ledger uncertain."""
+        if self.has_pending_reconcile or self._provisional_after_absorb:
+            if abs(self.position - venue_position) > 1e-12:
+                return venue_position
+            if self._provisional_after_absorb:
+                self._provisional_after_absorb = False
+                self._reconcile_watermarks.clear()
         if self.last_fill_ts is None or time.time() - self.last_fill_ts > 30.0:
             return venue_position
         return self.position
