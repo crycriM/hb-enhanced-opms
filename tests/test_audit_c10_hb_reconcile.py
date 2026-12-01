@@ -117,3 +117,69 @@ def test_ambiguous_unmatched_reconcile_uses_authoritative_position_for_sizing():
     ))
     assert observer.position == pytest.approx(1.0)  # PnL overlap remains provisional
     assert observer.position_for_decision(1.25) == pytest.approx(1.25)
+
+
+def test_genuine_fill_long_after_untracked_change_is_not_absorbed():
+    from perp_bot.config import PerpPairConfig
+    from perp_bot.keeper import Keeper
+
+    keeper = Keeper(object(), PerpPairConfig(coin="ETH", max_market_data_age_s=60.0))
+    observer = FillObserver(venue="hyperliquid", symbol="BTC-USD", ledger=keeper._pnl)
+    keeper._reconcile_observer = observer
+
+    # Startup flat adoption
+    observer.update_mid(100.0, ts=1000.0)
+    keeper._mid_history.append((1000.0, 100.0))
+    keeper._reconcile_pnl_position(0.0)
+
+    # Untracked +0.25 position change on venue
+    observer.update_mid(100.0, ts=1060.0)
+    keeper._mid_history.append((1060.0, 100.0))
+    keeper._reconcile_pnl_position(0.25)
+
+    # Hours later, genuine +0.25 buy fill arrives (well past poll + fill-lag window)
+    observer.update_mid(100.0, ts=5000.0)
+    keeper._mid_history.append((5000.0, 100.0))
+    observer._on_fill_event(0, None, _make_fill_event(
+        TradeType.BUY, "101.0", "0.25", trade_id="genuine-much-later",
+    ))
+
+    assert observer.position == pytest.approx(0.5)
+    assert observer.position_for_decision(0.5) == pytest.approx(0.5)
+
+
+def test_fully_absorbed_reconcile_stays_provisional_until_venue_confirms_ledger_position():
+    from perp_bot.config import PerpPairConfig
+    from perp_bot.keeper import Keeper
+
+    keeper = Keeper(object(), PerpPairConfig(coin="ETH", max_market_data_age_s=60.0))
+    observer = FillObserver(venue="hyperliquid", symbol="BTC-USD", ledger=keeper._pnl)
+    keeper._reconcile_observer = observer
+
+    observer.update_mid(100.0, ts=1000.0)
+    keeper._mid_history.append((1000.0, 100.0))
+    keeper._reconcile_pnl_position(0.0)
+
+    # Untracked +0.25 reconcile, then immediate same-sized genuine buy absorbs all of it
+    observer.update_mid(100.0, ts=1005.0)
+    keeper._mid_history.append((1005.0, 100.0))
+    keeper._reconcile_pnl_position(0.25)
+    observer._on_fill_event(0, None, _make_fill_event(
+        TradeType.BUY, "101.0", "0.25", trade_id="absorbed-same-size",
+    ))
+
+    # Even with no remaining reconcile watermark and a fresh last_fill_ts, decision sizing
+    # must stay on venue truth (0.5) until the ledger is reconciled to match venue (0.5).
+    assert observer.position == pytest.approx(0.25)
+    assert observer.position_for_decision(0.5) == pytest.approx(0.5)
+
+    # Venue read confirms/reconciles ledger up to 0.5 -> observer exits provisional mode.
+    keeper._reconcile_pnl_position(0.5)
+    assert observer.position == pytest.approx(0.5)
+    assert observer.position_for_decision(0.5) == pytest.approx(0.5)
+
+    # Subsequent local fill before next venue poll is trusted directly.
+    observer._on_fill_event(0, None, _make_fill_event(
+        TradeType.BUY, "101.0", "0.1", trade_id="post-confirm-fill",
+    ))
+    assert observer.position_for_decision(0.5) == pytest.approx(0.6)
