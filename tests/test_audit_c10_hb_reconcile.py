@@ -27,7 +27,7 @@ def _make_fill_event(trade_type=TradeType.BUY, price="100.0", amount="1.0", trad
 def test_fill_observer_snapshot_ahead_does_not_double_position():
     ledger = PnLLedger(venue="hyperliquid", symbol="BTC-USD")
     # Simulate Keeper._reconcile_pnl_position running BEFORE FillObserver sees the fill
-    ledger.on_fill(Fill(ts=1000.0, side="buy", price=110.0, size=1.0, mid_at_fill=110.0, label="reconcile"))
+    ledger.on_fill(Fill(ts=1001.0, side="buy", price=110.0, size=1.0, mid_at_fill=110.0, label="reconcile"))
     assert ledger.position == pytest.approx(1.0)
 
     obs = FillObserver(venue="hyperliquid", symbol="BTC-USD", ledger=ledger)
