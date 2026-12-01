@@ -52,7 +52,7 @@ def test_startup_adoption_is_not_absorbed_and_funding_is_preserved():
     ledger = PnLLedger(venue="hyperliquid", symbol="BTC-USD")
     # Startup position adoption is not a pending fill to absorb.
     ledger.on_fill(Fill(ts=900.0, side="buy", price=100.0, size=1.0,
-                        mid_at_fill=100.0, label="reconcile"))
+                        mid_at_fill=100.0, label="adoption"))
     ledger.on_funding(950.0, rate=0.001, mid=100.0)
     obs = FillObserver(venue="hyperliquid", symbol="BTC-USD", ledger=ledger)
 
@@ -99,3 +99,21 @@ def test_keeper_marks_first_authoritative_position_as_startup_adoption():
 
     assert keeper._pnl.fills[0].label == "adoption"
     assert obs.position == pytest.approx(1.5)
+
+
+def test_ambiguous_unmatched_reconcile_uses_authoritative_position_for_sizing():
+    from perp_bot.config import PerpPairConfig
+    from perp_bot.keeper import Keeper
+
+    keeper = Keeper(object(), PerpPairConfig(coin="BTC", max_market_data_age_s=60.0))
+    keeper._mid_history.append((1000.0, 100.0))
+    observer = FillObserver(venue="hyperliquid", symbol="BTC-USD", ledger=keeper._pnl)
+    keeper._reconcile_observer = observer
+    keeper._reconcile_pnl_position(0.0)  # startup flat baseline
+    keeper._reconcile_pnl_position(1.0)  # source of the overlap cannot be joined to a trade id
+
+    observer._on_fill_event(0, None, _make_fill_event(
+        TradeType.BUY, "100.0", "0.25", trade_id="new-after-adjustment",
+    ))
+    assert observer.position == pytest.approx(1.0)  # PnL overlap remains provisional
+    assert observer.position_for_decision(1.25) == pytest.approx(1.25)
