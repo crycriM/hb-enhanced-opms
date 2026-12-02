@@ -169,11 +169,11 @@ def test_fully_absorbed_reconcile_stays_provisional_until_venue_confirms_ledger_
     ))
 
     # Even with no remaining reconcile watermark and a fresh last_fill_ts, decision sizing
-    # must stay on venue truth (0.5) until the ledger is reconciled to match venue (0.5).
+    # uses venue position while absorption remains provisional.
     assert observer.position == pytest.approx(0.25)
     assert observer.position_for_decision(0.5) == pytest.approx(0.5)
 
-    # Venue read confirms/reconciles ledger up to 0.5 -> observer exits provisional mode.
+    # A changed venue position confirms forward progress and restores normal sizing.
     keeper._reconcile_pnl_position(0.5)
     assert observer.position == pytest.approx(0.5)
     assert observer.position_for_decision(0.5) == pytest.approx(0.5)
@@ -185,7 +185,7 @@ def test_fully_absorbed_reconcile_stays_provisional_until_venue_confirms_ledger_
     assert observer.position_for_decision(0.5) == pytest.approx(0.6)
 
 
-def test_absorbed_fill_survives_equal_stale_reads_for_15_second_lag_and_recovers(monkeypatch):
+def test_absorbed_fill_survives_equal_stale_reads_for_15_second_lag_and_recovers():
     import opms.analytics.fill_observer as observer_module
     import perp_bot.keeper as keeper_module
     from perp_bot.config import PerpPairConfig
@@ -209,16 +209,20 @@ def test_absorbed_fill_survives_equal_stale_reads_for_15_second_lag_and_recovers
         observer = FillObserver(venue="hyperliquid", symbol="BTC-USD", ledger=keeper._pnl)
         keeper._reconcile_observer = observer
         observer.update_mid(100.0, ts=clock.now)
+        keeper._mid_history.append((clock.now, 100.0))
         keeper._reconcile_pnl_position(0.0)
 
         # An external +0.25 change is reconciled, then a real +0.25 fill is
         # absorbed. The account cache keeps returning its pre-fill value for 15 s.
         clock.now = 1_010.0
+        observer.update_mid(100.0, ts=clock.now)
+        keeper._mid_history.append((clock.now, 100.0))
         keeper._reconcile_pnl_position(0.25)
         clock.now = 1_020.0
         observer._on_fill_event(0, None, _make_fill_event(
             TradeType.BUY, "100.0", "0.25", trade_id="lagged-1",
         ))
+        assert observer._provisional_after_absorb
         true_position = 0.50
         for seconds in range(0, 15, 5):
             clock.now = 1_020.0 + seconds
@@ -238,6 +242,8 @@ def test_absorbed_fill_survives_equal_stale_reads_for_15_second_lag_and_recovers
 
         # A forward venue observation restores usable, accurate sizing.
         clock.now = 1_055.0
+        observer.update_mid(100.0, ts=clock.now)
+        keeper._mid_history.append((clock.now, 100.0))
         keeper._reconcile_pnl_position(true_position)
         assert observer.position_for_decision(true_position) == pytest.approx(true_position)
         assert not observer.position_is_provisional

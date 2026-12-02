@@ -147,6 +147,11 @@ def intent_is_quoting(intent: ExecIntent | None) -> bool:
     return intent is not None and intent.quote is not None
 
 
+def should_suspend_quotes(reason: str | None, intent: ExecIntent | None, *, allow_quotes: bool) -> bool:
+    """Suspend only quoting intents; non-quoting recovery remains actionable."""
+    return bool(reason and intent_is_quoting(intent) and allow_quotes)
+
+
 def intent_to_execution_request(intent: ExecIntent | None) -> ExecutionRequest | None:
     if intent is None:
         return None

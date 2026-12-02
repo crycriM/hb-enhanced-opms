@@ -47,6 +47,7 @@ from .perp_mm_bridge import (
     ExecutionRequest,
     InProcessClient,
     intent_is_quoting,
+    should_suspend_quotes,
     intent_to_execution_request,
     intent_to_order_specs,
 )
@@ -420,6 +421,7 @@ class PerpMMController(ControllerBase):
         self.keeper.config.size_step = float(rules.min_base_amount_increment or 0) or None
 
         current_position = self._position_for_decision()
+        position_provisional = self._fill_observer.position_is_provisional
         equity = self._current_equity()
         positions = {
             self.config.coin: Position(
@@ -439,6 +441,11 @@ class PerpMMController(ControllerBase):
             "funding_rate": funding_rate,
         })
         self._note_equity(equity)
+        if position_provisional:
+            # The cached account value may be stale while reconciled PnL and the
+            # last venue value agree. Cancel quoting until freshness is proven;
+            # existing non-quoting recovery intents remain executable.
+            self._quote_suspension_reason = "position_reconcile_provisional"
         if equity is not None:
             await self.keeper._tick()
         else:
@@ -772,8 +779,11 @@ class PerpMMController(ControllerBase):
         )
         keep: set[str] = set()
 
-        if (self._quote_suspension_reason and intent_is_quoting(self._client.last_intent)
-                and self._quote_liveness.allow_quotes(self.market_data_provider.time())):
+        if should_suspend_quotes(
+            self._quote_suspension_reason,
+            self._client.last_intent,
+            allow_quotes=self._quote_liveness.allow_quotes(self.market_data_provider.time()),
+        ):
             # Cancel-only: stop quote executors, create nothing, and leave any
             # running close alone. An already-open liveness circuit falls
             # through to its own failsafe below; it never creates quotes.

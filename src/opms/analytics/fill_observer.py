@@ -78,6 +78,8 @@ class FillObserver:
         self._seen_trade_ids: set[str] = set()
         self._fill_receipt_sequence = 0
         self._provisional_after_absorb = False
+        self._provisional_after_absorb_since: float | None = None
+        self._provisional_position_at_absorb: float | None = None
         now_mono = time.monotonic()
         now_wall = time.time()
         self._reconcile_watermarks: dict[int, tuple[int, float, float, Optional[float]]] = {
@@ -229,6 +231,8 @@ class FillObserver:
         self._reconcile_watermarks = remaining_watermarks
         if absorbed_any:
             self._provisional_after_absorb = True
+            self._provisional_after_absorb_since = time.monotonic()
+            self._provisional_position_at_absorb = self.position
 
     @staticmethod
     def _fee_in_quote_token(event: OrderFilledEvent) -> float:
@@ -270,6 +274,7 @@ class FillObserver:
             self._seen_trade_ids.add(key)
 
         self._fill_receipt_sequence += 1
+        was_provisional = self._provisional_after_absorb
         ts = float(event.timestamp)
         self.last_fill_ts = time.time()  # receipt time drives position reconciliation
         side = "buy" if event.trade_type == TradeType.BUY else "sell"
@@ -296,6 +301,8 @@ class FillObserver:
             # propagate into Hummingbot's event dispatcher.
             logger.error("FillObserver: dropping malformed fill %r", fill)
             return
+        if was_provisional and self._provisional_after_absorb:
+            self._provisional_after_absorb_since = time.monotonic()
         self._markout.on_fill(ts, side, price, size)
 
         # Slippage: (fill_price - mid_at_fill) × direction / mid, in bps.
@@ -362,14 +369,36 @@ class FillObserver:
         self._prune_expired_watermarks()
         return bool(self._reconcile_watermarks)
 
+    @property
+    def position_is_provisional(self) -> bool:
+        """Whether venue/ledger position provenance is too weak to open quotes."""
+        return self.has_pending_reconcile or self._provisional_after_absorb
+
     def position_for_decision(self, venue_position: float) -> float:
-        """Use venue truth when a provisional overlap or absorption leaves the ledger uncertain."""
+        """Use venue position while overlap is unresolved, but retain quote uncertainty.
+
+        Equal values do not prove that the account cache has advanced past an
+        absorbed fill. Without a venue snapshot sequence/timestamp, require a
+        full poll-plus-lag window after the last fill before accepting equality.
+        A changed venue position is forward evidence and restores normal sizing.
+        """
         if self.has_pending_reconcile or self._provisional_after_absorb:
             if abs(self.position - venue_position) > 1e-12:
                 return venue_position
             if self._provisional_after_absorb:
-                self._provisional_after_absorb = False
-                self._reconcile_watermarks.clear()
+                forward_change = (
+                    self._provisional_position_at_absorb is not None
+                    and abs(venue_position - self._provisional_position_at_absorb) > 1e-12
+                )
+                elapsed = (time.monotonic() - self._provisional_after_absorb_since
+                           if self._provisional_after_absorb_since is not None else 0.0)
+                if forward_change or elapsed >= RECONCILE_WATERMARK_TTL_S:
+                    self._provisional_after_absorb = False
+                    self._provisional_after_absorb_since = None
+                    self._provisional_position_at_absorb = None
+                    self._reconcile_watermarks.clear()
+                else:
+                    return venue_position
         if self.last_fill_ts is None or time.time() - self.last_fill_ts > 30.0:
             return venue_position
         return self.position
