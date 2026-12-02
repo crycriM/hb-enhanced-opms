@@ -183,3 +183,70 @@ def test_fully_absorbed_reconcile_stays_provisional_until_venue_confirms_ledger_
         TradeType.BUY, "101.0", "0.1", trade_id="post-confirm-fill",
     ))
     assert observer.position_for_decision(0.5) == pytest.approx(0.6)
+
+
+def test_absorbed_fill_survives_equal_stale_reads_for_15_second_lag_and_recovers(monkeypatch):
+    import opms.analytics.fill_observer as observer_module
+    import perp_bot.keeper as keeper_module
+    from perp_bot.config import PerpPairConfig
+    from perp_bot.keeper import Keeper
+
+    class Clock:
+        now = 1_000.0
+
+        def time(self):
+            return self.now
+
+        def monotonic(self):
+            return self.now
+
+    clock = Clock()
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(observer_module, "time", clock)
+    monkeypatch.setattr(keeper_module, "time", clock)
+    try:
+        keeper = Keeper(object(), PerpPairConfig(coin="ETH", max_market_data_age_s=60.0))
+        observer = FillObserver(venue="hyperliquid", symbol="BTC-USD", ledger=keeper._pnl)
+        keeper._reconcile_observer = observer
+        observer.update_mid(100.0, ts=clock.now)
+        keeper._reconcile_pnl_position(0.0)
+
+        # An external +0.25 change is reconciled, then a real +0.25 fill is
+        # absorbed. The account cache keeps returning its pre-fill value for 15 s.
+        clock.now = 1_010.0
+        keeper._reconcile_pnl_position(0.25)
+        clock.now = 1_020.0
+        observer._on_fill_event(0, None, _make_fill_event(
+            TradeType.BUY, "100.0", "0.25", trade_id="lagged-1",
+        ))
+        true_position = 0.50
+        for seconds in range(0, 15, 5):
+            clock.now = 1_020.0 + seconds
+            assert observer.position_for_decision(0.25) == pytest.approx(0.25)
+            assert observer.position_is_provisional
+
+        # Repeated fills must extend uncertainty while the cache is stale.
+        clock.now = 1_040.0
+        observer._on_fill_event(0, None, _make_fill_event(
+            TradeType.BUY, "100.0", "0.10", trade_id="lagged-2",
+        ))
+        true_position += 0.10
+        for seconds in range(0, 15, 5):
+            clock.now = 1_040.0 + seconds
+            observer.position_for_decision(0.25)
+            assert observer.position_is_provisional
+
+        # A forward venue observation restores usable, accurate sizing.
+        clock.now = 1_055.0
+        keeper._reconcile_pnl_position(true_position)
+        assert observer.position_for_decision(true_position) == pytest.approx(true_position)
+        assert not observer.position_is_provisional
+
+        # Ordinary fills after recovery are handled directly.
+        clock.now = 1_056.0
+        observer._on_fill_event(0, None, _make_fill_event(
+            TradeType.BUY, "100.0", "0.05", trade_id="after-recovery",
+        ))
+        assert observer.position_for_decision(true_position) == pytest.approx(true_position + 0.05)
+    finally:
+        monkeypatch.undo()
