@@ -246,3 +246,20 @@ class TestFillObserverWiring:
         assert hasattr(obs, "update_mid")
         assert hasattr(obs, "explain")
         assert hasattr(obs, "n_fills")
+
+
+def test_position_provenance_suspends_only_quotes_and_allows_close_recovery():
+    from opms.controllers.generic.perp_mm_bridge import should_suspend_quotes
+
+    quote = ExecIntent(
+        venue="hl", coin="BTC", target_inventory=0.0,
+        quote=QuoteSpec(bid_price=99.0, ask_price=101.0, bid_size=1.0, ask_size=1.0),
+    )
+    close = ExecIntent(
+        venue="hl", coin="BTC", target_inventory=0.0,
+        current_inventory=0.25, quote=None, urgency="emergency",
+    )
+
+    assert should_suspend_quotes("position_reconcile_provisional", quote, allow_quotes=True)
+    assert not should_suspend_quotes("position_reconcile_provisional", close, allow_quotes=True)
+    assert not should_suspend_quotes("", quote, allow_quotes=True)
