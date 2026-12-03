@@ -441,11 +441,6 @@ class PerpMMController(ControllerBase):
             "funding_rate": funding_rate,
         })
         self._note_equity(equity)
-        if position_provisional:
-            # The cached account value may be stale while reconciled PnL and the
-            # last venue value agree. Cancel quoting until freshness is proven;
-            # existing non-quoting recovery intents remain executable.
-            self._quote_suspension_reason = "position_reconcile_provisional"
         if equity is not None:
             await self.keeper._tick()
         else:
@@ -463,6 +458,14 @@ class PerpMMController(ControllerBase):
             if (intent is not None and not self.keeper.shadow_mode
                     and abs(intent.target_inventory - intent.current_inventory) >= 1e-12):
                 await self._client.send_intent(intent)
+        # Sampled again after the tick / position apply: either may have just
+        # created a reconcile watermark, and this cycle's executor actions
+        # must already see it.
+        if position_provisional or self._fill_observer.position_is_provisional:
+            # The cached account value may be stale while reconciled PnL and the
+            # last venue value agree. Cancel quoting until freshness is proven;
+            # existing non-quoting recovery intents remain executable.
+            self._quote_suspension_reason = "position_reconcile_provisional"
         self._note_peak_equity()
 
     def _note_equity(self, equity: Decimal | None) -> None:
