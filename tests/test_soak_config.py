@@ -12,25 +12,42 @@ def _config(account: str, coin: str) -> dict:
     return yaml.safe_load(path.read_text())
 
 
-def test_dual_soak_profile_fits_account_margin_budget_at_critical_caps():
-    conservative_prices = {"ETH": 3_000.0, "SOL": 150.0}
+def test_single_account_flat_soak_profile_fits_margin_and_min_notional():
+    conservative_high = {"ETH": 3_000.0, "SOL": 150.0}
+    conservative_low = {"ETH": 1_000.0, "SOL": 40.0}
     expected = {
-        "e2_mm1": {"ETH": (0.1, 0.1, 0.125), "SOL": (-1.0, 1.0, 1.25)},
-        "e3_sub1": {"ETH": (-0.1, 0.1, 0.125), "SOL": (1.0, 1.0, 1.25)},
+        "ETH": (0.0, 0.015, 0.1, 0.15),
+        "SOL": (0.0, 0.3, 1.5, 3.0),
     }
 
-    for account, coins in expected.items():
-        critical_notional = 0.0
-        for coin, (target, soft_cap, hard_cap) in coins.items():
-            cfg = _config(account, coin)
-            assert (cfg["target_inventory"], cfg["max_position"], cfg["critical_position"]) == (
-                target, soft_cap, hard_cap,
-            )
-            assert hard_cap > abs(target)
-            critical_notional += (abs(target) + hard_cap) * conservative_prices[coin]
+    critical_notional = 0.0
+    for coin, (target, quote_size, soft_cap, hard_cap) in expected.items():
+        cfg = _config("e2_mm1", coin)
+        assert (
+            cfg["target_inventory"],
+            cfg.get("quote_size"),
+            cfg["max_position"],
+            cfg["critical_position"],
+        ) == (target, quote_size, soft_cap, hard_cap)
+        assert cfg["account_id"] == "e2_mm1"
+        assert cfg["leverage"] == 6
+        assert cfg["shadow_mode"] is False
+        # Quote notional stays above Hyperliquid's $10 minimum even under drawdown prices
+        assert quote_size * conservative_low[coin] >= 10.0
+        assert hard_cap > soft_cap >= quote_size
+        critical_notional += hard_cap * conservative_high[coin]
 
-        initial_margin_ratio = critical_notional / 6 / 300
-        assert initial_margin_ratio <= 0.75
+    initial_margin_ratio = critical_notional / 6 / 300
+    assert initial_margin_ratio <= 0.75
+
+
+def test_single_soak_runner_defaults_flat_and_portable():
+    runner = (ROOT / "deploy/run_single_live_soak.sh").read_text()
+    assert 'SOAK_FLAT_TARGETS="${SOAK_FLAT_TARGETS:-1}"' in runner
+    assert 'MIN_COLLATERAL="${MIN_COLLATERAL:-300}"' in runner
+    assert "single-account diagnostic; cross-account USDC-flat stop is unavailable" not in runner
+    assert "decision_log_path" in runner
+    assert "$REPO/hummingbot" in runner
 
 
 def test_dual_ena_override_profile_has_equal_opposite_targets():
