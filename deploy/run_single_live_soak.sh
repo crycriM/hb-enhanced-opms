@@ -1,29 +1,42 @@
 #!/usr/bin/env bash
-# Run one bounded real-Hummingbot MM session on one account.
+# Run one bounded real-Hummingbot MM session on one net cross-margin account.
 #
-# This is an explicitly gated mainnet write.  It uses a disposable HB runtime,
-# imports only e2_mm1 into that runtime, monitors account margin read-only, then
-# cancels and flattens the scoped market state before returning.
-# Diagnostic only: a single-account run cannot exercise the two-account
-# zero-net-USDC STOP_QUOTING target. It can still exercise emergency exits.
+# This is an explicitly gated mainnet write. It uses a disposable HB runtime,
+# imports only the target account (default e2_mm1) into that runtime, quotes
+# around target_inventory=0.0, monitors account margin read-only, then cancels
+# and flattens the scoped market state before returning.
 set -euo pipefail
 
 DURATION="${1:-1800}"
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
-HB_SOURCE="${HB_SOURCE:-/home/christian/sources/hummingbot}"
-PY="${PY:-/home/christian/miniforge3/envs/hummingbot/bin/python}"
+if [[ -z "${HB_SOURCE:-}" ]]; then
+  if [[ -d "$REPO/hummingbot/hummingbot" ]]; then
+    HB_SOURCE="$REPO/hummingbot"
+  else
+    HB_SOURCE="/home/christian/sources/hummingbot"
+  fi
+fi
+if [[ -z "${PY:-}" ]]; then
+  if [[ -x "$REPO/hb-enhanced-opms/.venv/bin/python" ]]; then
+    PY="$REPO/hb-enhanced-opms/.venv/bin/python"
+  else
+    PY="/home/christian/miniforge3/envs/hummingbot/bin/python"
+  fi
+fi
 ENV_FILE="${OPMS_ENV_FILE:-$REPO/.env}"
 ACCOUNT_ID="${ACCOUNT_ID:-e2_mm1}"
 read -r -a COINS <<< "${SOAK_COINS:-ETH SOL}"
 SCRIPT_CONFIG="${SOAK_SCRIPT_CONFIG:-opms_perp_mm_${ACCOUNT_ID}_soak.yml}"
 SOAK_LEVERAGE="${SOAK_LEVERAGE:-6}"
 SOAK_RISK_GATES="${SOAK_RISK_GATES:-disabled}"
+SOAK_FLAT_TARGETS="${SOAK_FLAT_TARGETS:-1}"
 CONFIG_DIR="${SOAK_CONFIG_DIR:-$REPO/hb-enhanced-opms/deploy/hummingbot/conf}"
 SOAK_UPDATE_INTERVAL="${SOAK_UPDATE_INTERVAL:-5}"
-MIN_COLLATERAL="${MIN_COLLATERAL:-600}"
+MIN_COLLATERAL="${MIN_COLLATERAL:-300}"
 MAX_DRAWDOWN_PCT="${MAX_DRAWDOWN_PCT:-1.0}"
 STAMP="$(date +%Y%m%dT%H%M%S)"
 ARTIFACT_DIR="${ARTIFACT_DIR:-$REPO/hb-enhanced-opms/logs/live_soak_${STAMP}}"
+LOG_DIR="$REPO/hb-enhanced-opms/logs/hb_soak"
 COMMON_PYTHONPATH="$REPO/hb-enhanced-opms/src:$REPO/perp-bot/src:$REPO/mm-core/src"
 
 [[ "$DURATION" =~ ^[0-9]+$ && "$DURATION" -gt 0 && "$DURATION" -le 3600 ]] || {
@@ -86,9 +99,18 @@ cp -a "$HB_SOURCE/conf" "$RUNTIME/conf"
 mkdir -p "$RUNTIME/data" "$RUNTIME/logs"
 cp --remove-destination "$CONFIG_DIR/scripts/$SCRIPT_CONFIG" \
    "$RUNTIME/conf/scripts/"
+mkdir -p "$LOG_DIR"
 for coin in "${COINS[@]}"; do
-  cp --remove-destination "$CONFIG_DIR/controllers/perp_mm_${ACCOUNT_ID}_${coin,,}_soak.yml" \
-     "$RUNTIME/conf/controllers/"
+  dest="$RUNTIME/conf/controllers/perp_mm_${ACCOUNT_ID}_${coin,,}_soak.yml"
+  cp --remove-destination "$CONFIG_DIR/controllers/perp_mm_${ACCOUNT_ID}_${coin,,}_soak.yml" "$dest"
+  "$PY" -c '
+import sys, yaml
+from pathlib import Path
+p = Path(sys.argv[1])
+data = yaml.safe_load(p.read_text())
+data["decision_log_path"] = sys.argv[2]
+p.write_text(yaml.safe_dump(data, sort_keys=False))
+' "$dest" "$LOG_DIR/perp_mm_${ACCOUNT_ID}_${coin,,}_soak.decisions.jsonl"
 done
 cp --remove-destination "$REPO/hb-enhanced-opms/deploy/hummingbot/scripts/validate_hb_soak_config.py" \
    "$RUNTIME/scripts/"
@@ -116,16 +138,11 @@ fi
 )
 
 if [[ "${OPMS_HB_DRY_RUN:-}" == "1" ]]; then
-  echo "warning: single-account diagnostic; cross-account USDC-flat stop is unavailable" >&2
   echo "live soak dry-run passed: runtime prepared and config validated; no Hummingbot process started"
   exit 0
 fi
 
-LOG_DIR="$REPO/hb-enhanced-opms/logs/hb_soak"
-mkdir -p "$LOG_DIR"
-
-echo "warning: single-account diagnostic; cross-account USDC-flat stop is unavailable" >&2
-echo "starting e2_mm1 live soak: duration=${DURATION}s artifact_dir=$ARTIFACT_DIR"
+echo "starting $ACCOUNT_ID live soak: duration=${DURATION}s coins=${COINS[*]} artifact_dir=$ARTIFACT_DIR"
 (
   cd "$RUNTIME"
   exec env OPMS_ENV_FILE="$ENV_FILE" CONFIG_PASSWORD="$PASSWORD" \
@@ -155,7 +172,7 @@ wait "$MON_PID"
 MON_STATUS=$?
 set -e
 
-if ! rg -q "Strategy opms_perp_mm started successfully" "$ARTIFACT_DIR/launcher.log"; then
+if ! grep -q "Strategy opms_perp_mm started successfully" "$ARTIFACT_DIR/launcher.log"; then
   echo "Hummingbot strategy did not report successful startup" >&2
   HB_STATUS=1
 fi

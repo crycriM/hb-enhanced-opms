@@ -81,7 +81,7 @@ def main() -> int:
             raise ValueError(f"unexpected soak targets: {targets!r}")
     elif args.flat_targets:
         if any(abs(target) > 1e-12 for target in targets.values()):
-            raise ValueError(f"single-market soak targets must be flat: {targets!r}")
+            raise ValueError(f"flat-target soak targets must be 0.0: {targets!r}")
     else:
         expected = ({"ETH-USD": 0.1, "SOL-USD": -1.0} if account == "e2_mm1"
                     else {"ETH-USD": -0.1, "SOL-USD": 1.0})
