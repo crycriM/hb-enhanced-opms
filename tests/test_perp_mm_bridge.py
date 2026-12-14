@@ -6,7 +6,10 @@ migration plan, run without Docker/hummingbot in the loop.
 """
 
 import json
+import logging
 import time
+from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
@@ -218,6 +221,84 @@ def test_zero_sized_quote_side_is_not_routed():
     assert intent_to_order_specs(intent) == [
         OrderSpec(side="buy", price=99.0, amount=0.1, urgency="normal"),
     ]
+
+
+def _specs_with_post_only(required: bool) -> list[OrderSpec]:
+    from mm_core.contracts import ExecIntent, QuoteSpec
+
+    return intent_to_order_specs(ExecIntent(
+        venue="hyperliquid", coin="BTC", target_inventory=0.0, current_inventory=0.0,
+        quote=QuoteSpec(bid_price=99.0, ask_price=101.0, bid_size=1.0, ask_size=1.0,
+                        post_only_required=required),
+    ))
+
+
+@pytest.mark.parametrize("required", [True, False])
+def test_post_only_required_is_preserved_on_both_quote_legs(required):
+    specs = _specs_with_post_only(required)
+
+    assert [(s.side, s.post_only_required) for s in specs] == [
+        ("buy", required), ("sell", required),
+    ]
+
+
+def _quoting_controller(monkeypatch):
+    from opms.controllers.generic import perp_mm_controller as pmc
+
+    # conftest mocks the action class, and its config base takes no maker_buffer_bps.
+    monkeypatch.setattr(pmc, "CreateExecutorAction", SimpleNamespace)
+    monkeypatch.setattr(pmc, "BufferedMakerExecutorConfig", SimpleNamespace)
+    controller = object.__new__(pmc.PerpMMController)
+    controller.config = SimpleNamespace(
+        id="t", connector_name="hyperliquid_perpetual", trading_pair="BTC-USD",
+        leverage=1, quote_post_only_buffer_bps=8.0,
+    )
+    rules = SimpleNamespace(min_base_amount_increment=Decimal("0.001"),
+                            min_order_size=Decimal("0.001"), min_notional_size=Decimal("0"))
+    controller.market_data_provider = SimpleNamespace(get_trading_rules=lambda *a: rules)
+    controller.get_current_price = lambda *a: Decimal("100")
+    return controller
+
+
+def _emitted(actions):
+    return [(a.executor_config.side.name, a.executor_config.execution_strategy.name)
+            for a in actions]
+
+
+def _rejections(caplog):
+    return [r.getMessage() for r in caplog.records
+            if r.levelno >= logging.ERROR and "post_only_required" in r.getMessage()]
+
+
+def test_post_only_quote_keeps_the_maker_path(monkeypatch, caplog):
+    controller = _quoting_controller(monkeypatch)
+
+    actions = controller._quote_create_actions(_specs_with_post_only(True), 1.0)
+
+    assert _emitted(actions) == [("BUY", "LIMIT_MAKER"), ("SELL", "LIMIT_MAKER")]
+    assert _rejections(caplog) == []
+
+
+def test_non_post_only_quote_is_rejected_not_sent_as_limit_maker(monkeypatch, caplog):
+    controller = _quoting_controller(monkeypatch)
+
+    actions = controller._quote_create_actions(_specs_with_post_only(False), 1.0)
+
+    assert _emitted(actions) == []
+    rejections = _rejections(caplog)
+    assert rejections and all("BTC-USD" in m for m in rejections)
+
+
+@pytest.mark.parametrize(("rejected", "kept"), [("buy", "SELL"), ("sell", "BUY")])
+def test_non_post_only_rejection_is_per_leg(monkeypatch, caplog, rejected, kept):
+    controller = _quoting_controller(monkeypatch)
+    specs = _specs_with_post_only(True)
+    next(s for s in specs if s.side == rejected).post_only_required = False
+
+    actions = controller._quote_create_actions(specs, 1.0)
+
+    assert _emitted(actions) == [(kept, "LIMIT_MAKER")]
+    assert _rejections(caplog)
 
 
 def test_intent_to_order_specs_de_risk():
