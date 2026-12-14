@@ -29,6 +29,7 @@ class OrderSpec:
     amount: float = 0.0
     reduce_only: bool = False
     urgency: str = "normal"
+    post_only_required: bool = True
 
 
 @dataclass
@@ -187,13 +188,15 @@ def intent_to_order_specs(intent: ExecIntent | None) -> list[OrderSpec]:
                                     price=intent.quote.bid_price,
                                     amount=intent.quote.bid_size,
                                     reduce_only=current < 0,
-                                    urgency=intent.urgency))
+                                    urgency=intent.urgency,
+                                    post_only_required=intent.quote.post_only_required))
         if intent.quote.ask_price is not None and intent.quote.ask_size > 0:
             specs.append(OrderSpec(side="sell",
                                     price=intent.quote.ask_price,
                                     amount=intent.quote.ask_size,
                                     reduce_only=current > 0,
-                                    urgency=intent.urgency))
+                                    urgency=intent.urgency,
+                                    post_only_required=intent.quote.post_only_required))
         return specs
 
     return []

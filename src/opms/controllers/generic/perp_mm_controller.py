@@ -1029,6 +1029,12 @@ class PerpMMController(ControllerBase):
         for spec in specs:
             if spec.side is None or spec.amount <= 0:
                 continue
+            if not spec.post_only_required:
+                logger.error(
+                    "%s quote leg %s has post_only_required=False; refusing LIMIT_MAKER quote",
+                    self.config.trading_pair, spec.side,
+                )
+                continue
             price = self._buffered_maker_price(spec)
             if price is None:
                 continue
